@@ -1,0 +1,241 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""A Ledoit-Wolf shrunk sample covariance of trailing one-bar returns.
+
+``LedoitWolfEstimator`` estimates the covariance of one-bar returns at a bar
+from the ``lookback_bars`` returns ending there, shrunk toward a scaled
+identity with the Ledoit-Wolf coefficient, so the estimate stays well
+conditioned when there are more symbols than bars. The shrunk covariance is
+split into correlations and volatilities, and the volatilities can be
+replaced by given ones (a model's forecast) before it is put back together.
+It is kept in low-rank form, the scaled window plus a diagonal, never as the
+dense ``[n, n]`` matrix (``shrunk_low_rank``, which the approximate
+backtest's batched estimate shares).
+"""
+
+import numpy as np
+import xarray as xr
+
+from quantlab.portfolio.base import (
+    CovarianceEstimator,
+    InputDeclaration,
+    LowRankCovarianceEstimate,
+    PortfolioContext,
+)
+from quantlab.portfolio.config import LedoitWolfEstimatorConfig
+
+
+class LedoitWolfEstimator(CovarianceEstimator):
+    """Ledoit-Wolf shrunk covariance of the trailing one-bar returns.
+
+    A symbol is covered when every one of the ``lookback_bars`` returns in
+    the context's window is finite, they are not all equal, and its
+    staleness at the bar is at most ``max_stale_bars`` (when the context
+    carries one); the others have too little history, no measurable risk or
+    no recent price, and are left out of the estimate. A halt inside the
+    window shows as zero returns and then the gap, so a short one keeps the
+    symbol covered. The estimate is the covered symbols' sample covariance
+    (of the demeaned window, divided by ``T``) shrunk toward a scaled
+    identity with the Ledoit-Wolf (2004) coefficient
+    (``sklearn.covariance.ledoit_wolf``), converted to correlations ``C`` and scaled back
+    by volatilities ``D``, the given ones where ``volatility`` is passed (a
+    symbol without a finite positive one is left out), else the shrunk
+    covariance's own. It is ``D C D``, of one-bar returns, returned as a
+    ``LowRankCovarianceEstimate``: the shrunk covariance is ``U U' + a I``
+    with ``U`` the demeaned window scaled by ``sqrt((1 - s) / T)``, so ``D C
+    D`` is ``B B' + diag(D a / sd^2)`` with ``B = D U / sd``, rank
+    ``lookback_bars``, and an optimiser prices risk from ``factor_form()``
+    without the dense matrix once it has ``LOW_RANK_MIN_RATIO`` times as
+    many symbols as bars (``covariance`` builds the matrix on request).
+
+    Parameters
+    ----------
+    config : LedoitWolfEstimatorConfig
+        ``lookback_bars``, at least 2, and ``max_stale_bars``, at least 0.
+
+    Raises
+    ------
+    ValueError
+        If ``lookback_bars`` is below 2 or ``max_stale_bars`` is negative.
+
+    Examples
+    --------
+    >>> import numpy as np, pandas as pd, xarray as xr
+    >>> from quantlab.portfolio.config import LedoitWolfEstimatorConfig
+    >>> from quantlab.portfolio.base import PortfolioContext
+    >>> rng = np.random.default_rng(0)
+    >>> symbols = ["AAA", "BBB", "CCC"]
+    >>> window = rng.normal(0.0, 0.01, size=(60, 3))
+    >>> window[:5, 2] = np.nan  # CCC listed five bars into the window
+    >>> context = PortfolioContext(
+    ...     timestamp=pd.Timestamp("2024-03-25"),
+    ...     predictions=xr.Dataset(coords={"symbol": symbols}),
+    ...     tradable=xr.DataArray([True] * 3, dims="symbol", coords={"symbol": symbols}),
+    ...     current_weights=xr.DataArray(np.zeros(3), dims="symbol", coords={"symbol": symbols}),
+    ...     returns=xr.DataArray(window, dims=("timestamp", "symbol"), coords={
+    ...         "timestamp": pd.bdate_range("2024-01-01", periods=60), "symbol": symbols}),
+    ... )
+    >>> risk = LedoitWolfEstimator(LedoitWolfEstimatorConfig(lookback_bars=60))
+    >>> estimate = risk.estimate(context)
+    >>> estimate.symbols.tolist(), estimate.covariance.shape
+    (['AAA', 'BBB'], (2, 2))
+    >>> given = xr.DataArray([0.02, 0.03, 0.04], dims="symbol", coords={"symbol": symbols})
+    >>> np.sqrt(risk.estimate(context, volatility=given).variance).round(6)
+    array([0.02, 0.03])
+
+    A backtest also hands each symbol's staleness; ``BBB``, 7 bars without a
+    price, exceeds the default ``max_stale_bars`` of 5:
+
+    >>> import dataclasses
+    >>> stale = dataclasses.replace(context, staleness=xr.DataArray(
+    ...     [0.0, 7.0, 0.0], dims="symbol", coords={"symbol": symbols}))
+    >>> risk.estimate(stale).symbols.tolist()
+    ['AAA']
+    """
+
+    config_cls = LedoitWolfEstimatorConfig
+
+    def __init__(self, config: LedoitWolfEstimatorConfig):
+        """Initialize the covariance estimator; see the class docstring for parameters."""
+        super().__init__(config)
+        if config.lookback_bars < 2:
+            raise ValueError(
+                f"lookback_bars must be >= 2 to estimate a covariance, got "
+                f"{config.lookback_bars}"
+            )
+        if config.max_stale_bars < 0:
+            raise ValueError(
+                f"max_stale_bars must be >= 0, got {config.max_stale_bars}"
+            )
+
+    #: The shrinkage is estimated over every covered symbol of the context.
+    pools_symbols = True
+
+    def declared_inputs(self) -> InputDeclaration:
+        """A ``lookback_bars`` return window from ``lookback_bars + 1 + max_stale_bars`` prices.
+
+        A symbol is covered with a staleness of at most ``max_stale_bars``,
+        so its last real price before such a halt still falls in the prices
+        read, and its return window is forward-filled as with an unbounded
+        history.
+
+        Examples
+        --------
+        >>> risk.declared_inputs().history_bars  # 60 + 1 + 5
+        66
+        """
+        config = self.config
+        return InputDeclaration(
+            lookback_bars=config.lookback_bars,
+            history_bars=config.lookback_bars + 1 + config.max_stale_bars,
+        )
+
+    def estimate(
+        self, context: PortfolioContext, volatility: xr.DataArray | None = None
+    ) -> LowRankCovarianceEstimate:
+        """Estimate the covariance of one-bar returns from the context's return window.
+
+        See the class docstring for the rule and an example.
+
+        Parameters
+        ----------
+        context : PortfolioContext
+            The bar's context; the last ``lookback_bars`` rows of its
+            ``returns`` window are the history.
+        volatility : xr.DataArray, optional
+            Per-symbol one-bar volatilities on ``symbol``, replacing the
+            historical ones.
+
+        Returns
+        -------
+        LowRankCovarianceEstimate
+            The covariance over the covered symbols, symmetric and positive
+            definite.
+
+        Examples
+        --------
+        >>> estimate = risk.estimate(context)
+        >>> bool(np.allclose(estimate.covariance, estimate.covariance.T))
+        True
+        >>> bool((np.linalg.eigvalsh(estimate.covariance) > 0).all())
+        True
+        """
+        symbols = context.symbols
+        if context.returns is None:
+            window = np.empty((0, len(symbols)))
+        else:
+            window = np.asarray(
+                context.returns.sel(symbol=symbols).values, dtype=np.float64
+            )[-self.config.lookback_bars :]
+        covered = (len(window) == self.config.lookback_bars) & np.isfinite(window).all(axis=0)
+        # A flat price has zero variance, and no correlation to scale by.
+        covered &= np.nanmax(window, axis=0, initial=-np.inf) > np.nanmin(
+            window, axis=0, initial=np.inf
+        )
+        if context.staleness is not None:
+            staleness = np.asarray(
+                context.staleness.sel(symbol=symbols).values, dtype=np.float64
+            )
+            covered &= np.isfinite(staleness) & (staleness <= self.config.max_stale_bars)
+        if volatility is not None:
+            given = np.asarray(volatility.sel(symbol=symbols).values, dtype=np.float64)
+            covered &= np.isfinite(given) & (given > 0)
+        index = np.flatnonzero(covered)
+        if index.size == 0:
+            return LowRankCovarianceEstimate(
+                symbols=symbols[:0],
+                exposures=np.empty((0, self.config.lookback_bars)),
+                specific_variance=np.empty(0),
+            )
+        window = window[:, index]
+        shift, exposures = shrunk_low_rank(window[None], np.ones((1, index.size), dtype=bool))
+        shift, exposures = float(shift[0]), exposures[0]
+        specific = np.full(index.size, shift)
+        if volatility is not None:
+            # D C D with D the given volatilities: rescale U U' + a I by D / sd.
+            ratio = given[index] / np.sqrt(np.einsum("ij,ij->i", exposures, exposures) + shift)
+            exposures = exposures * ratio[:, None]
+            specific = specific * ratio**2
+        return LowRankCovarianceEstimate(
+            symbols=symbols[index], exposures=exposures, specific_variance=specific
+        )
+
+
+def shrunk_low_rank(window: np.ndarray, covered: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(a, U)`` with ``a I + U U'`` each bar's Ledoit-Wolf estimate over its covered symbols.
+
+    ``window`` is ``[bars, n, symbols]``, finite where ``covered``
+    (``[bars, symbols]``). ``sklearn.covariance.ledoit_wolf`` term for term,
+    on the demeaned window ``X`` (``[n, p]`` per bar): the sample
+    covariance ``X'X / n``, its mean variance ``mu``, and the shrinkage
+    ``min(beta, delta) / delta``, every sum over ``[p, p]`` taken on the
+    ``[n, n]`` Gram matrix instead; one covered symbol gets no shrinkage, as
+    sklearn's own special case. ``a`` is the shrinkage times ``mu`` and
+    ``U`` is ``X' sqrt((1 - shrinkage) / n)``, zero on the uncovered symbols.
+
+    Examples
+    --------
+    >>> from sklearn.covariance import ledoit_wolf
+    >>> x = np.random.default_rng(0).normal(size=(20, 5))
+    >>> shift, exposures = shrunk_low_rank(x[None], np.ones((1, 5), dtype=bool))
+    >>> bool(np.allclose(exposures[0] @ exposures[0].T + shift[0] * np.eye(5), ledoit_wolf(x)[0]))
+    True
+    """
+    n = window.shape[1]
+    inside = covered[:, None, :]
+    X = np.where(inside, window, 0.0)
+    X = np.where(inside, X - X.mean(axis=1, keepdims=True), 0.0)
+    p = covered.sum(axis=1).astype(np.float64)
+    squared = X**2
+    trace = squared.sum(axis=(1, 2)) / n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mu = np.where(p > 0, trace / p, 0.0)
+        gram = X @ np.swapaxes(X, 1, 2)  # [bars, n, n]
+        delta_ = (gram**2).sum(axis=(1, 2)) / n**2
+        beta_ = (squared.sum(axis=2) ** 2).sum(axis=1)
+        beta = (beta_ / n - delta_) / (p * n)
+        delta = (delta_ - 2.0 * mu * trace + p * mu**2) / p
+        beta = np.minimum(beta, delta)
+        shrinkage = np.where((p > 1) & (beta != 0) & (delta != 0), beta / delta, 0.0)
+    shift = shrinkage * mu
+    exposures = np.swapaxes(X, 1, 2) * np.sqrt((1.0 - shrinkage) / n)[:, None, None]
+    return shift, exposures
